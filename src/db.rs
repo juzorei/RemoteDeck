@@ -2,7 +2,7 @@ use crate::crypto::{b64_decode, b64_encode, decrypt, derive_key, encrypt, random
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS connections (
     updated_at TEXT NOT NULL
 );
 "#;
+
+pub const EXPORT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectionEntry {
@@ -72,6 +74,58 @@ pub struct ConnectionUpdate {
     pub password: Option<String>,
     /// Remove the stored password.
     pub clear_password: bool,
+}
+
+/// A connection record in an export file. It never contains password material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportConnection {
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: i64,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Top-level JSON document used by `export` and `import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportData {
+    pub version: u32,
+    pub connections: Vec<ExportConnection>,
+}
+
+/// Outcome of importing an export file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+    pub updated: usize,
+}
+
+impl std::fmt::Display for ImportSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "imported: {}, skipped: {}, updated: {}",
+            self.imported, self.skipped, self.updated
+        )
+    }
+}
+
+pub fn parse_import_json(json: &str) -> Result<ExportData> {
+    let data: ExportData = serde_json::from_str(json).context("invalid import JSON")?;
+    prepare_connections(&data)?;
+    Ok(data)
 }
 
 pub fn normalize_protocol(protocol: &str) -> Option<&'static str> {
@@ -433,6 +487,110 @@ impl Store {
         Ok(entry)
     }
 
+    /// Export all connections without any password or ciphertext data.
+    pub fn export_connections(&self) -> Result<ExportData> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT name, protocol, host, port, username, tags, notes,
+                   password_ciphertext IS NOT NULL, created_at, updated_at
+            FROM connections
+            ORDER BY name COLLATE NOCASE ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tags_json: String = row.get(5)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(ExportConnection {
+                name: row.get(0)?,
+                protocol: row.get(1)?,
+                host: row.get(2)?,
+                port: row.get(3)?,
+                username: row.get(4)?,
+                tags,
+                notes: row.get(6)?,
+                has_password: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })?;
+        let connections = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ExportData {
+            version: EXPORT_VERSION,
+            connections,
+        })
+    }
+
+    /// Validate and import connections from an export document.
+    ///
+    /// Without `replace`, existing names are skipped. With `replace`, their metadata is
+    /// updated while any stored password is left untouched.
+    pub fn import_connections(&self, data: &ExportData, replace: bool) -> Result<ImportSummary> {
+        let prepared = prepare_connections(data)?;
+        let now = now_iso();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut summary = ImportSummary::default();
+        for connection in prepared {
+            let exists: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM connections WHERE name = ?1)",
+                params![connection.name],
+                |row| row.get(0),
+            )?;
+            if exists != 0 {
+                if replace {
+                    tx.execute(
+                        r#"
+                        UPDATE connections
+                        SET protocol = ?1, host = ?2, port = ?3, username = ?4,
+                            tags = ?5, notes = ?6, updated_at = ?7
+                        WHERE name = ?8
+                        "#,
+                        params![
+                            connection.protocol,
+                            connection.host,
+                            connection.port,
+                            connection.username,
+                            connection.tags_json,
+                            connection.notes,
+                            now,
+                            connection.name,
+                        ],
+                    )?;
+                    summary.updated += 1;
+                } else {
+                    summary.skipped += 1;
+                }
+            } else {
+                let created_at = connection.created_at.as_deref().unwrap_or(&now);
+                let updated_at = connection.updated_at.as_deref().unwrap_or(&now);
+                tx.execute(
+                    r#"
+                    INSERT INTO connections(
+                        name, protocol, host, port, username, tags,
+                        password_nonce, password_ciphertext, notes, created_at, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9)
+                    "#,
+                    params![
+                        connection.name,
+                        connection.protocol,
+                        connection.host,
+                        connection.port,
+                        connection.username,
+                        connection.tags_json,
+                        connection.notes,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+                summary.imported += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(summary)
+    }
+
     pub fn list(&self, protocol: Option<&str>, tag: Option<&str>) -> Result<Vec<ConnectionEntry>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -529,6 +687,85 @@ impl Store {
         let count = conn.execute("DELETE FROM connections WHERE name = ?1", params![name])?;
         Ok(count > 0)
     }
+}
+
+struct PreparedConnection {
+    name: String,
+    protocol: &'static str,
+    host: String,
+    port: i64,
+    username: Option<String>,
+    tags_json: String,
+    notes: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+fn prepare_connections(data: &ExportData) -> Result<Vec<PreparedConnection>> {
+    if data.version != EXPORT_VERSION {
+        return Err(anyhow!(
+            "unsupported export version {}; expected version {}",
+            data.version,
+            EXPORT_VERSION
+        ));
+    }
+    let mut prepared = Vec::with_capacity(data.connections.len());
+    for (index, connection) in data.connections.iter().enumerate() {
+        let item = prepare_connection(connection).with_context(|| {
+            format!(
+                "invalid connection at index {index} (name {:?})",
+                connection.name
+            )
+        })?;
+        prepared.push(item);
+    }
+    Ok(prepared)
+}
+
+fn prepare_connection(connection: &ExportConnection) -> Result<PreparedConnection> {
+    let name = connection.name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("name must not be empty"));
+    }
+    let protocol = normalize_protocol(&connection.protocol)
+        .ok_or_else(|| anyhow!("unsupported protocol {:?}", connection.protocol))?;
+    let host = connection.host.trim();
+    if host.is_empty() {
+        return Err(anyhow!("host must not be empty"));
+    }
+    if !(1..=65535).contains(&connection.port) {
+        return Err(anyhow!("port must be between 1 and 65535"));
+    }
+    let tags: Vec<String> = connection
+        .tags
+        .iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let tags_json = serde_json::to_string(&tags)?;
+    let created_at = connection.created_at.trim();
+    let created_at = if created_at.is_empty() {
+        None
+    } else {
+        Some(created_at.to_string())
+    };
+    let updated_at = connection.updated_at.trim();
+    let updated_at = if updated_at.is_empty() {
+        None
+    } else {
+        Some(updated_at.to_string())
+    };
+    Ok(PreparedConnection {
+        name: name.to_string(),
+        protocol,
+        host: host.to_string(),
+        port: connection.port,
+        username: connection.username.clone(),
+        tags_json,
+        notes: connection.notes.clone(),
+        created_at,
+        updated_at,
+    })
 }
 
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionEntry> {

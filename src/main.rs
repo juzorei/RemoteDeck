@@ -2,7 +2,7 @@ mod crypto;
 mod db;
 mod launch;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use db::{ConnectionEntry, ConnectionUpdate, NewConnection, Store};
 use std::path::PathBuf;
@@ -92,6 +92,22 @@ enum Command {
         protocol: Option<String>,
         #[arg(long)]
         tag: Option<String>,
+        /// Output the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export connections as JSON without passwords.
+    Export {
+        /// Write the JSON document to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import connections from an exported JSON file.
+    Import {
+        path: PathBuf,
+        /// Update existing connections instead of skipping them.
+        #[arg(long)]
+        replace: bool,
     },
     /// Search connections by name, host, user, tags or notes.
     Search { query: String },
@@ -186,9 +202,47 @@ fn main() -> Result<()> {
                 println!("updated {name:?} -> {:?}", entry.name);
             }
         }
-        Command::List { protocol, tag } => {
+        Command::List {
+            protocol,
+            tag,
+            json,
+        } => {
             let entries = store.list(protocol.as_deref(), tag.as_deref())?;
-            print_entries(&entries);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                print_entries(&entries);
+            }
+        }
+        Command::Export { output } => {
+            let data = store.export_connections()?;
+            let json = serde_json::to_string_pretty(&data)?;
+            match output {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent).with_context(|| {
+                                format!("failed to create directory {}", parent.display())
+                            })?;
+                        }
+                    }
+                    std::fs::write(&path, format!("{json}\n"))
+                        .with_context(|| format!("failed to write {}", path.display()))?;
+                    println!(
+                        "exported {} connection(s) to {}",
+                        data.connections.len(),
+                        path.display()
+                    );
+                }
+                None => println!("{json}"),
+            }
+        }
+        Command::Import { path, replace } => {
+            let json = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let data = db::parse_import_json(&json)?;
+            let summary = store.import_connections(&data, replace)?;
+            println!("{summary}");
         }
         Command::Search { query } => {
             let entries = store.search(&query)?;
