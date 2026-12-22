@@ -337,3 +337,87 @@ fn print_entry_detail(entry: &ConnectionEntry) {
         println!("notes: {notes}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_new_cli_commands() {
+        let cli = Cli::try_parse_from([
+            "remotedeck",
+            "edit",
+            "prod-ssh",
+            "--host",
+            "10.0.0.20",
+            "--port",
+            "2222",
+            "--protocol",
+            "ssh",
+            "--user",
+            "bob",
+            "--tags",
+            "prod,web",
+            "--notes",
+            "updated",
+            "--password-env",
+            "MY_PASSWORD",
+            "--clear-password",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Edit {
+                name,
+                new_name,
+                protocol,
+                host,
+                port,
+                user,
+                tags,
+                notes,
+                password,
+                password_env,
+                clear_password,
+            } => {
+                assert_eq!(name, "prod-ssh");
+                assert!(new_name.is_none());
+                assert_eq!(protocol.as_deref(), Some("ssh"));
+                assert_eq!(host.as_deref(), Some("10.0.0.20"));
+                assert_eq!(port, Some(2222));
+                assert_eq!(user.as_deref(), Some("bob"));
+                assert_eq!(tags, Some(vec!["prod".to_string(), "web".to_string()]));
+                assert_eq!(notes.as_deref(), Some("updated"));
+                assert!(password.is_none());
+                assert_eq!(password_env.as_deref(), Some("MY_PASSWORD"));
+                assert!(clear_password);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["remotedeck", "export", "--output", "out.json"]).unwrap();
+        match cli.command {
+            Command::Export { output } => {
+                assert_eq!(output.as_deref(), Some(std::path::Path::new("out.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["remotedeck", "import", "in.json", "--replace"]).unwrap();
+        match cli.command {
+            Command::Import { path, replace } => {
+                assert_eq!(path, std::path::PathBuf::from("in.json"));
+                assert!(replace);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["remotedeck", "list", "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::List { json: true, .. }));
+    }
+
+    #[test]
+    fn export_rejects_password_flag() {
+        assert!(Cli::try_parse_from(["remotedeck", "export", "--include-passwords"]).is_err());
+    }
+}

@@ -792,18 +792,19 @@ fn now_iso() -> String {
 
 fn next_timestamp(previous: &str) -> String {
     let now = Utc::now();
-    let chosen = match DateTime::parse_from_rfc3339(previous) {
-        Ok(previous) => {
-            let previous = previous.with_timezone(&Utc);
-            if now <= previous {
-                previous + Duration::milliseconds(1)
-            } else {
-                now
-            }
-        }
-        Err(_) => now,
+    let candidate = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let Ok(previous) = DateTime::parse_from_rfc3339(previous) else {
+        return candidate;
     };
-    chosen.to_rfc3339_opts(SecondsFormat::Millis, true)
+    let previous = previous.with_timezone(&Utc);
+    let candidate_is_later = DateTime::parse_from_rfc3339(&candidate)
+        .map(|candidate| candidate.with_timezone(&Utc) > previous)
+        .unwrap_or(false);
+    if candidate_is_later {
+        candidate
+    } else {
+        (previous + Duration::milliseconds(1)).to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
 }
 
 #[cfg(test)]
@@ -900,5 +901,615 @@ mod tests {
         }
         let store = Store::open(&path, Some("wrong-master")).unwrap();
         assert!(store.password_for("x").is_err());
+    }
+
+    #[test]
+    fn edit_changes_only_given_fields() {
+        let store = Store::open_in_memory(Some("master-123")).unwrap();
+        store
+            .add(&NewConnection {
+                name: "prod-ssh".into(),
+                protocol: "ssh".into(),
+                host: "old.example".into(),
+                port: Some(2222),
+                username: Some("alice".into()),
+                tags: vec!["prod".into(), "web".into()],
+                password: Some("secret".into()),
+                notes: Some("initial notes".into()),
+            })
+            .unwrap();
+        let original = store.get_by_name("prod-ssh").unwrap().unwrap();
+
+        let updated = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    host: Some("new.example".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(updated.name, "prod-ssh");
+        assert_eq!(updated.host, "new.example");
+        assert_eq!(updated.protocol, original.protocol);
+        assert_eq!(updated.port, original.port);
+        assert_eq!(updated.username, original.username);
+        assert_eq!(updated.tags, original.tags);
+        assert_eq!(updated.notes, original.notes);
+        assert_eq!(updated.has_password, original.has_password);
+        assert_eq!(updated.created_at, original.created_at);
+        assert_ne!(updated.updated_at, original.updated_at);
+        assert_eq!(
+            store.password_for("prod-ssh").unwrap().as_deref(),
+            Some("secret")
+        );
+
+        let updated = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    protocol: Some("rdp".into()),
+                    port: Some(3390),
+                    username: Some("bob".into()),
+                    tags: Some(vec!["lab".into(), " ".into(), "rdp".into()]),
+                    notes: Some("changed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.protocol, "rdp");
+        assert_eq!(updated.port, 3390);
+        assert_eq!(updated.username.as_deref(), Some("bob"));
+        assert_eq!(updated.tags, vec!["lab".to_string(), "rdp".to_string()]);
+        assert_eq!(updated.notes.as_deref(), Some("changed"));
+        assert_eq!(updated.host, "new.example");
+        assert!(updated.has_password);
+        assert_eq!(
+            store.password_for("prod-ssh").unwrap().as_deref(),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn edit_validates_fields_and_missing_record() {
+        let store = Store::open_in_memory(None).unwrap();
+        let err = store
+            .update_connection("missing", &ConnectionUpdate::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+
+        store.add(&new("prod-ssh", "ssh")).unwrap();
+        store.add(&new("other", "rdp")).unwrap();
+
+        let err = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    protocol: Some("ftp".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("protocol"));
+
+        let err = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    host: Some("  ".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("host"));
+
+        for port in [0, 65536] {
+            let err = store
+                .update_connection(
+                    "prod-ssh",
+                    &ConnectionUpdate {
+                        port: Some(port),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("port"));
+        }
+
+        let err = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    new_name: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+
+        assert_eq!(
+            store.get_by_name("prod-ssh").unwrap().unwrap().host,
+            "example.test"
+        );
+
+        let renamed = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    new_name: Some("renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "renamed");
+        assert!(store.get_by_name("prod-ssh").unwrap().is_none());
+        assert!(store.get_by_name("renamed").unwrap().is_some());
+    }
+
+    #[test]
+    fn edit_password_set_and_clear_with_master() {
+        let store = Store::open_in_memory(Some("master-123")).unwrap();
+        store.add(&new("prod-ssh", "ssh")).unwrap();
+        let original = store.get_by_name("prod-ssh").unwrap().unwrap();
+        assert!(!original.has_password);
+
+        let updated = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    password: Some("first-secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(updated.has_password);
+        assert_eq!(
+            store.password_for("prod-ssh").unwrap().as_deref(),
+            Some("first-secret")
+        );
+        assert_eq!(updated.host, original.host);
+        assert_eq!(updated.username, original.username);
+        assert_eq!(updated.tags, original.tags);
+
+        let updated = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    password: Some("second-secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(updated.has_password);
+        assert_eq!(
+            store.password_for("prod-ssh").unwrap().as_deref(),
+            Some("second-secret")
+        );
+
+        let err = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    password: Some("ignored".into()),
+                    clear_password: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("clear"));
+        assert_eq!(
+            store.password_for("prod-ssh").unwrap().as_deref(),
+            Some("second-secret")
+        );
+
+        let updated = store
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    clear_password: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.has_password);
+        assert!(store.password_for("prod-ssh").unwrap().is_none());
+        assert_eq!(updated.name, "prod-ssh");
+        assert_eq!(updated.host, original.host);
+    }
+
+    #[test]
+    fn edit_password_without_master() {
+        let store = Store::open_in_memory(None).unwrap();
+        store.add(&new("no-master", "ssh")).unwrap();
+        let err = store
+            .update_connection(
+                "no-master",
+                &ConnectionUpdate {
+                    password: Some("secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("master password"));
+        assert!(
+            !store
+                .get_by_name("no-master")
+                .unwrap()
+                .unwrap()
+                .has_password
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let store = Store::open(&path, Some("master-123")).unwrap();
+            store
+                .add(&NewConnection {
+                    password: Some("secret".into()),
+                    ..new("with-password", "ssh")
+                })
+                .unwrap();
+        }
+        let store = Store::open(&path, None).unwrap();
+        assert!(
+            store
+                .get_by_name("with-password")
+                .unwrap()
+                .unwrap()
+                .has_password
+        );
+        let updated = store
+            .update_connection(
+                "with-password",
+                &ConnectionUpdate {
+                    clear_password: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.has_password);
+
+        let store = Store::open(&path, Some("master-123")).unwrap();
+        assert!(store.password_for("with-password").unwrap().is_none());
+    }
+
+    #[test]
+    fn export_omits_passwords_and_ciphertext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let store = Store::open(&path, Some("master-123")).unwrap();
+        store
+            .add(&NewConnection {
+                name: "prod-ssh".into(),
+                protocol: "ssh".into(),
+                host: "10.0.0.10".into(),
+                port: Some(2222),
+                username: Some("alice".into()),
+                tags: vec!["prod".into(), "web".into()],
+                password: Some("super-secret-password".into()),
+                notes: Some("primary shell".into()),
+            })
+            .unwrap();
+        store.add(&new("db-rdp", "rdp")).unwrap();
+
+        let secret = "super-secret-password";
+        let (nonce, ciphertext): (String, String) = {
+            let conn = store.lock().unwrap();
+            conn.query_row(
+                "SELECT password_nonce, password_ciphertext FROM connections WHERE name = 'prod-ssh'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        let data = store.export_connections().unwrap();
+        assert_eq!(data.version, 1);
+        assert_eq!(data.connections.len(), 2);
+        let exported = data
+            .connections
+            .iter()
+            .find(|connection| connection.name == "prod-ssh")
+            .unwrap();
+        assert_eq!(exported.protocol, "ssh");
+        assert_eq!(exported.host, "10.0.0.10");
+        assert_eq!(exported.port, 2222);
+        assert_eq!(exported.username.as_deref(), Some("alice"));
+        assert_eq!(exported.tags, vec!["prod".to_string(), "web".to_string()]);
+        assert_eq!(exported.notes.as_deref(), Some("primary shell"));
+        assert!(exported.has_password);
+        assert!(!exported.created_at.is_empty());
+        assert!(!exported.updated_at.is_empty());
+
+        let json = serde_json::to_string_pretty(&data).unwrap();
+        assert!(!json.contains(secret));
+        assert!(!json.contains(&nonce));
+        assert!(!json.contains(&ciphertext));
+        assert!(!json.contains("password_nonce"));
+        assert!(!json.contains("password_ciphertext"));
+
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["version"].as_u64(), Some(1));
+        let keys: Vec<&str> = value["connections"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in keys {
+            assert!(
+                matches!(
+                    key,
+                    "name"
+                        | "protocol"
+                        | "host"
+                        | "port"
+                        | "username"
+                        | "tags"
+                        | "notes"
+                        | "has_password"
+                        | "created_at"
+                        | "updated_at"
+                ),
+                "unexpected export key: {key}"
+            );
+        }
+
+        let reparsed = parse_import_json(&json).unwrap();
+        assert_eq!(reparsed, data);
+    }
+
+    #[test]
+    fn import_adds_skips_and_replaces() {
+        let source = Store::open_in_memory(Some("source-master")).unwrap();
+        source
+            .add(&NewConnection {
+                name: "prod-ssh".into(),
+                protocol: "ssh".into(),
+                host: "10.0.0.10".into(),
+                port: Some(2222),
+                username: Some("alice".into()),
+                tags: vec!["prod".into()],
+                password: Some("source-secret".into()),
+                notes: Some("shell".into()),
+            })
+            .unwrap();
+        source.add(&new("db-rdp", "rdp")).unwrap();
+        let exported = source.export_connections().unwrap();
+
+        let target = Store::open_in_memory(Some("target-master")).unwrap();
+        let summary = target.import_connections(&exported, false).unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                imported: 2,
+                skipped: 0,
+                updated: 0
+            }
+        );
+        let entries = target.list(None, None).unwrap();
+        assert_eq!(entries.len(), 2);
+        let prod = target.get_by_name("prod-ssh").unwrap().unwrap();
+        assert_eq!(prod.host, "10.0.0.10");
+        assert_eq!(prod.port, 2222);
+        assert_eq!(prod.username.as_deref(), Some("alice"));
+        assert_eq!(prod.tags, vec!["prod".to_string()]);
+        assert_eq!(prod.notes.as_deref(), Some("shell"));
+        assert!(!prod.has_password);
+        assert!(target.password_for("prod-ssh").unwrap().is_none());
+        let db_rdp = target.get_by_name("db-rdp").unwrap().unwrap();
+        assert_eq!(db_rdp.port, 3389);
+
+        let summary = target.import_connections(&exported, false).unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                imported: 0,
+                skipped: 2,
+                updated: 0
+            }
+        );
+        assert_eq!(target.list(None, None).unwrap().len(), 2);
+
+        target
+            .update_connection(
+                "prod-ssh",
+                &ConnectionUpdate {
+                    password: Some("keep-me".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut changed = exported.clone();
+        let prod = changed
+            .connections
+            .iter_mut()
+            .find(|connection| connection.name == "prod-ssh")
+            .unwrap();
+        prod.host = "10.0.0.20".into();
+        prod.port = 2200;
+        prod.username = Some("bob".into());
+        prod.tags = vec!["staging".into()];
+        prod.notes = Some("updated".into());
+        changed.connections.push(ExportConnection {
+            name: "new-vnc".into(),
+            protocol: "vnc".into(),
+            host: "10.0.0.30".into(),
+            port: 5901,
+            username: None,
+            tags: vec!["lab".into()],
+            notes: None,
+            has_password: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+
+        let summary = target.import_connections(&changed, false).unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                imported: 1,
+                skipped: 2,
+                updated: 0
+            }
+        );
+        let prod = target.get_by_name("prod-ssh").unwrap().unwrap();
+        assert_eq!(prod.host, "10.0.0.10");
+        assert_eq!(prod.port, 2222);
+
+        let mut changed_again = changed.clone();
+        changed_again
+            .connections
+            .iter_mut()
+            .find(|connection| connection.name == "prod-ssh")
+            .unwrap()
+            .host = "10.0.0.40".into();
+        changed_again
+            .connections
+            .retain(|connection| connection.name != "new-vnc");
+        let summary = target.import_connections(&changed_again, true).unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                imported: 0,
+                skipped: 0,
+                updated: 2
+            }
+        );
+        let prod = target.get_by_name("prod-ssh").unwrap().unwrap();
+        assert_eq!(prod.host, "10.0.0.40");
+        assert_eq!(prod.port, 2200);
+        assert_eq!(prod.username.as_deref(), Some("bob"));
+        assert_eq!(prod.tags, vec!["staging".to_string()]);
+        assert_eq!(prod.notes.as_deref(), Some("updated"));
+        assert!(prod.has_password);
+        assert_eq!(
+            target.password_for("prod-ssh").unwrap().as_deref(),
+            Some("keep-me")
+        );
+        assert_eq!(target.list(None, None).unwrap().len(), 3);
+        assert!(target.get_by_name("new-vnc").unwrap().is_some());
+    }
+
+    #[test]
+    fn import_validation_errors_are_clear() {
+        let err = parse_import_json("{not json").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid import JSON"), "{message}");
+
+        let err = parse_import_json(r#"{"version":2,"connections":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("version 2"), "{err}");
+
+        let err = parse_import_json(r#"{"version":1}"#).unwrap_err();
+        assert!(format!("{err:#}").contains("connections"), "{err:#}");
+
+        for (json, expected) in [
+            (
+                r#"{"version":1,"connections":[{"protocol":"ssh","host":"h","port":22}]}"#,
+                "name",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","host":"h","port":22}]}"#,
+                "protocol",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","protocol":"ssh","port":22}]}"#,
+                "host",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","protocol":"ssh","host":"h"}]}"#,
+                "port",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":" ","protocol":"ssh","host":"h","port":22}]}"#,
+                "name",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","protocol":"ftp","host":"h","port":22}]}"#,
+                "protocol",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","protocol":"ssh","host":" ","port":22}]}"#,
+                "host",
+            ),
+            (
+                r#"{"version":1,"connections":[{"name":"a","protocol":"ssh","host":"h","port":0}]}"#,
+                "port",
+            ),
+        ] {
+            let err = parse_import_json(json).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in {message:?}"
+            );
+        }
+
+        let store = Store::open_in_memory(None).unwrap();
+        let bad = ExportData {
+            version: 1,
+            connections: vec![
+                ExportConnection {
+                    name: "valid".into(),
+                    protocol: "ssh".into(),
+                    host: "h".into(),
+                    port: 22,
+                    username: None,
+                    tags: vec![],
+                    notes: None,
+                    has_password: false,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+                ExportConnection {
+                    name: "invalid".into(),
+                    protocol: "ftp".into(),
+                    host: "h".into(),
+                    port: 22,
+                    username: None,
+                    tags: vec![],
+                    notes: None,
+                    has_password: false,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+            ],
+        };
+        assert!(store.import_connections(&bad, false).is_err());
+        assert!(store.list(None, None).unwrap().is_empty());
+
+        let mut wrong_version = bad.clone();
+        wrong_version.version = 2;
+        wrong_version.connections.truncate(1);
+        let err = store.import_connections(&wrong_version, false).unwrap_err();
+        assert!(err.to_string().contains("version"), "{err}");
+    }
+
+    #[test]
+    fn import_accepts_minimal_connection_fields() {
+        let data = parse_import_json(
+            r#"{"version":1,"connections":[{"name":"minimal","protocol":"SSH","host":"host.test","port":22}]}"#,
+        )
+        .unwrap();
+        let store = Store::open_in_memory(None).unwrap();
+        let summary = store.import_connections(&data, false).unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                imported: 1,
+                skipped: 0,
+                updated: 0
+            }
+        );
+        let entry = store.get_by_name("minimal").unwrap().unwrap();
+        assert_eq!(entry.protocol, "ssh");
+        assert!(entry.username.is_none());
+        assert!(entry.tags.is_empty());
+        assert!(entry.notes.is_none());
+        assert!(!entry.has_password);
+        assert!(!entry.created_at.is_empty());
+        assert!(!entry.updated_at.is_empty());
     }
 }
