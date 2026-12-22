@@ -1,11 +1,11 @@
 use crate::crypto::{b64_decode, b64_encode, decrypt, derive_key, encrypt, random_bytes, SALT_LEN};
 use anyhow::{anyhow, Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::Duration as StdDuration;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS settings (
@@ -53,6 +53,25 @@ pub struct NewConnection {
     pub tags: Vec<String>,
     pub password: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionUpdate {
+    /// New connection name. When omitted, the name is unchanged.
+    pub new_name: Option<String>,
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<i64>,
+    /// Set the username. An empty string clears it.
+    pub username: Option<String>,
+    /// Replace all tags. An empty list clears them.
+    pub tags: Option<Vec<String>>,
+    /// Set notes. An empty string clears them.
+    pub notes: Option<String>,
+    /// Plaintext password to encrypt and store. Requires the master password.
+    pub password: Option<String>,
+    /// Remove the stored password.
+    pub clear_password: bool,
 }
 
 pub fn normalize_protocol(protocol: &str) -> Option<&'static str> {
@@ -124,7 +143,7 @@ impl Store {
     fn configure(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(StdDuration::from_secs(5))?;
         Ok(())
     }
 
@@ -231,6 +250,187 @@ impl Store {
             }
         })?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_connection(
+        &self,
+        name: &str,
+        update: &ConnectionUpdate,
+    ) -> Result<ConnectionEntry> {
+        if update.password.is_some() && update.clear_password {
+            return Err(anyhow!(
+                "cannot set and clear the password at the same time"
+            ));
+        }
+
+        let new_name = match update.new_name.as_deref() {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("connection name must not be empty"));
+                }
+                trimmed.to_string()
+            }
+            None => name.to_string(),
+        };
+
+        let protocol = match update.protocol.as_deref() {
+            Some(value) => normalize_protocol(value)
+                .ok_or_else(|| anyhow!("unsupported protocol {value:?}"))?
+                .to_string(),
+            None => String::new(),
+        };
+
+        let host = match update.host.as_deref() {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("host must not be empty"));
+                }
+                trimmed.to_string()
+            }
+            None => String::new(),
+        };
+
+        if let Some(port) = update.port {
+            if !(1..=65535).contains(&port) {
+                return Err(anyhow!("port must be between 1 and 65535"));
+            }
+        }
+
+        let password = match &update.password {
+            Some(password) => {
+                let key = self.key.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "master password is required to store a password; set the master-password environment variable"
+                    )
+                })?;
+                Some(encrypt(key, password)?)
+            }
+            None => None,
+        };
+
+        let conn = self.lock()?;
+        let existing = conn
+            .query_row(
+                r#"
+                SELECT id, name, protocol, host, port, username, tags,
+                       password_ciphertext IS NOT NULL, notes, created_at, updated_at
+                FROM connections WHERE name = ?1
+                "#,
+                params![name],
+                row_to_entry,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("connection named {name:?} not found"))?;
+
+        let protocol = if protocol.is_empty() {
+            existing.protocol.clone()
+        } else {
+            protocol
+        };
+        let host = if host.is_empty() {
+            existing.host.clone()
+        } else {
+            host
+        };
+        let port = update.port.unwrap_or(existing.port);
+        let username = match &update.username {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => existing.username.clone(),
+        };
+        let tags = match &update.tags {
+            Some(values) => {
+                let normalized: Vec<String> = values
+                    .iter()
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect();
+                serde_json::to_string(&normalized)?
+            }
+            None => serde_json::to_string(&existing.tags)?,
+        };
+        let notes = match &update.notes {
+            Some(value) if value.is_empty() => None,
+            Some(value) => Some(value.clone()),
+            None => existing.notes.clone(),
+        };
+        let updated_at = next_timestamp(&existing.updated_at);
+
+        let rows = if let Some((nonce, ciphertext)) = &password {
+            conn.execute(
+                r#"
+                UPDATE connections
+                SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
+                    tags = ?6, notes = ?7, password_nonce = ?8, password_ciphertext = ?9,
+                    updated_at = ?10
+                WHERE name = ?11
+                "#,
+                params![
+                    new_name,
+                    protocol,
+                    host,
+                    port,
+                    username,
+                    tags,
+                    notes,
+                    nonce.as_str(),
+                    ciphertext.as_str(),
+                    updated_at,
+                    name,
+                ],
+            )
+        } else if update.clear_password {
+            conn.execute(
+                r#"
+                UPDATE connections
+                SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
+                    tags = ?6, notes = ?7, password_nonce = NULL, password_ciphertext = NULL,
+                    updated_at = ?8
+                WHERE name = ?9
+                "#,
+                params![new_name, protocol, host, port, username, tags, notes, updated_at, name,],
+            )
+        } else {
+            conn.execute(
+                r#"
+                UPDATE connections
+                SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
+                    tags = ?6, notes = ?7, updated_at = ?8
+                WHERE name = ?9
+                "#,
+                params![new_name, protocol, host, port, username, tags, notes, updated_at, name,],
+            )
+        }
+        .map_err(|err| {
+            if err.to_string().contains("UNIQUE") {
+                anyhow!("connection named {new_name:?} already exists")
+            } else {
+                anyhow!("failed to update connection: {err}")
+            }
+        })?;
+
+        if rows == 0 {
+            return Err(anyhow!("connection named {name:?} not found"));
+        }
+
+        let entry = conn.query_row(
+            r#"
+            SELECT id, name, protocol, host, port, username, tags,
+                   password_ciphertext IS NOT NULL, notes, created_at, updated_at
+            FROM connections WHERE name = ?1
+            "#,
+            params![new_name],
+            row_to_entry,
+        )?;
+        Ok(entry)
     }
 
     pub fn list(&self, protocol: Option<&str>, tag: Option<&str>) -> Result<Vec<ConnectionEntry>> {
@@ -350,7 +550,23 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionEntry> {
 }
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn next_timestamp(previous: &str) -> String {
+    let now = Utc::now();
+    let chosen = match DateTime::parse_from_rfc3339(previous) {
+        Ok(previous) => {
+            let previous = previous.with_timezone(&Utc);
+            if now <= previous {
+                previous + Duration::milliseconds(1)
+            } else {
+                now
+            }
+        }
+        Err(_) => now,
+    };
+    chosen.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 #[cfg(test)]

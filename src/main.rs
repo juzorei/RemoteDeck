@@ -4,7 +4,7 @@ mod launch;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use db::{ConnectionEntry, NewConnection, Store};
+use db::{ConnectionEntry, ConnectionUpdate, NewConnection, Store};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -55,6 +55,37 @@ enum Command {
         #[arg(long)]
         notes: Option<String>,
     },
+    /// Edit an existing connection, changing only the provided fields.
+    Edit {
+        name: String,
+        /// Rename the connection.
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<i64>,
+        /// Set the username (an empty string clears it).
+        #[arg(long)]
+        user: Option<String>,
+        /// Replace tags with a comma-separated list.
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+        /// Set notes (an empty string clears them).
+        #[arg(long)]
+        notes: Option<String>,
+        /// Password to encrypt and store (prefer --password-env).
+        #[arg(long)]
+        password: Option<String>,
+        /// Environment variable containing the password.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// Remove the stored password.
+        #[arg(long)]
+        clear_password: bool,
+    },
     /// List connections.
     List {
         #[arg(long)]
@@ -103,14 +134,7 @@ fn main() -> Result<()> {
             password_env,
             notes,
         } => {
-            let password = match (password, password_env) {
-                (Some(value), _) => Some(value),
-                (None, Some(env_name)) => Some(
-                    std::env::var(&env_name)
-                        .map_err(|_| anyhow!("environment variable {env_name} is not set"))?,
-                ),
-                (None, None) => None,
-            };
+            let password = resolve_password(password, password_env)?;
             let id = store.add(&NewConnection {
                 name: name.clone(),
                 protocol,
@@ -122,6 +146,45 @@ fn main() -> Result<()> {
                 notes,
             })?;
             println!("added {name:?} (id {id})");
+        }
+        Command::Edit {
+            name,
+            new_name,
+            protocol,
+            host,
+            port,
+            user,
+            tags,
+            notes,
+            password,
+            password_env,
+            clear_password,
+        } => {
+            if clear_password && (password.is_some() || password_env.is_some()) {
+                return Err(anyhow!(
+                    "--password and --password-env cannot be combined with --clear-password"
+                ));
+            }
+            let password = resolve_password(password, password_env)?;
+            let entry = store.update_connection(
+                &name,
+                &ConnectionUpdate {
+                    new_name,
+                    protocol,
+                    host,
+                    port,
+                    username: user,
+                    tags,
+                    notes,
+                    password,
+                    clear_password,
+                },
+            )?;
+            if entry.name == name {
+                println!("updated {name:?}");
+            } else {
+                println!("updated {name:?} -> {:?}", entry.name);
+            }
         }
         Command::List { protocol, tag } => {
             let entries = store.list(protocol.as_deref(), tag.as_deref())?;
@@ -161,6 +224,19 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn resolve_password(
+    password: Option<String>,
+    password_env: Option<String>,
+) -> Result<Option<String>> {
+    match (password, password_env) {
+        (Some(value), _) => Ok(Some(value)),
+        (None, Some(env_name)) => std::env::var(&env_name)
+            .map(Some)
+            .map_err(|_| anyhow!("environment variable {env_name} is not set")),
+        (None, None) => Ok(None),
+    }
 }
 
 fn print_entries(entries: &[ConnectionEntry]) {
