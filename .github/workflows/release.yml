@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Verify tag and read Cargo.toml metadata
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      binary: ${{ steps.meta.outputs.binary }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tag matches Cargo.toml version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          name=$(jq -r '.packages[0].name' <<<"$metadata")
+          version=$(jq -r '.packages[0].version' <<<"$metadata")
+          binary=$(jq -r '.packages[0].targets[] | select(.kind[] == "bin") | .name' <<<"$metadata" | head -n 1)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+          if [ -z "$binary" ] || [ "$binary" = "null" ]; then
+            echo "::error::No binary target found in Cargo.toml"
+            exit 1
+          fi
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "binary=${binary}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${name} v${version} (binary: ${binary})"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            binary_suffix: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary_suffix: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Package archive
+        shell: bash
+        env:
+          NAME: ${{ needs.meta.outputs.name }}
+          BINARY: ${{ needs.meta.outputs.binary }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          BINARY_SUFFIX: ${{ matrix.binary_suffix }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/${NAME}-v${VERSION}-${TARGET}"
+          mkdir -p "$stage_dir"
+          cp "target/${TARGET}/release/${BINARY}${BINARY_SUFFIX}" "$stage_dir/"
+          cp README.md LICENSE CHANGELOG.md "$stage_dir/"
+          if [ "$ARCHIVE" = "zip" ]; then
+            (cd dist && 7z a "${NAME}-v${VERSION}-${TARGET}.zip" "${NAME}-v${VERSION}-${TARGET}")
+          else
+            tar -czf "dist/${NAME}-v${VERSION}-${TARGET}.tar.gz" -C dist "${NAME}-v${VERSION}-${TARGET}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ needs.meta.outputs.name }}-v${{ needs.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        shell: bash
+        env:
+          NAME: ${{ needs.meta.outputs.name }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum \
+            "${NAME}-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "${NAME}-v${VERSION}-x86_64-pc-windows-msvc.zip" \
+            > "${NAME}-v${VERSION}-SHA256SUMS.txt"
+          cat "${NAME}-v${VERSION}-SHA256SUMS.txt"
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
