@@ -106,9 +106,11 @@ Global options must be given before the subcommand (or through environment varia
 | `export [--output PATH]` | Export connections as JSON without passwords |
 | `import PATH [--replace]` | Import connections from an export file |
 
+`search` matches literal substrings using Unicode case folding. For example, `search STRASSE` matches `Straße`, and `%` and `_` match only those characters. Each tag is searched as a separate value, not as JSON.
+
 ### Editing connections
 
-`edit` changes only the fields you pass and refreshes `updated_at`. The connection name stays the same unless `--new-name` is given. Passing an empty `--user` or `--notes` clears that field, and `--tags` replaces the tag list (an empty list clears it).
+`edit` reads and updates a profile in one SQLite write transaction, so concurrent edits to different fields do not overwrite each other. It changes only the fields you pass and refreshes `updated_at`. The connection name stays the same unless `--new-name` is given. Passing an empty `--user` or `--notes` clears that field, and `--tags` replaces the tag list (an empty list clears it).
 
 ```bash
 remotedeck edit prod-ssh --host 10.0.0.20 --port 2222 --tags prod,web --notes "Primary shell"
@@ -147,6 +149,8 @@ Connections are stored in a local SQLite database (`--db`/`REMOTEDECK_DB`, defau
 | VNC | `vncviewer <host>::<port>` |
 | Telnet | `telnet <host> <port>` |
 
+SFTP accepts IPv6 hosts with or without brackets: `2001:db8::1` and `[2001:db8::1]` both produce a destination such as `alice@[2001:db8::1]`.
+
 Platform differences:
 
 - `mstsc` is the built-in Windows Remote Desktop client and is not available on Linux or macOS by default; RDP records can still be stored and exported on any platform, and `--dry-run` works everywhere.
@@ -158,6 +162,8 @@ Platform differences:
 ## Import and export
 
 `export` writes a versioned JSON document with connection metadata only. Passwords, password nonces and ciphertexts are never included; `has_password` only reports whether a password is currently stored.
+
+With `--output`, RemoteDeck writes and syncs a temporary file in the destination directory before replacing the destination. It refuses to replace read-only files, symbolic links, the active SQLite database or its `-wal`, `-shm` and `-journal` files, including hard links to those SQLite files.
 
 ```json
 {
