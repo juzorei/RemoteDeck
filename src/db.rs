@@ -364,8 +364,10 @@ impl Store {
             None => None,
         };
 
-        let conn = self.lock()?;
-        let existing = conn
+        // Acquire the writer lock before reading fields that this edit must preserve.
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = tx
             .query_row(
                 r#"
                 SELECT id, name, protocol, host, port, username, tags,
@@ -419,7 +421,7 @@ impl Store {
         let updated_at = next_timestamp(&existing.updated_at);
 
         let rows = if let Some((nonce, ciphertext)) = &password {
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE connections
                 SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
@@ -442,7 +444,7 @@ impl Store {
                 ],
             )
         } else if update.clear_password {
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE connections
                 SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
@@ -453,7 +455,7 @@ impl Store {
                 params![new_name, protocol, host, port, username, tags, notes, updated_at, name,],
             )
         } else {
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE connections
                 SET name = ?1, protocol = ?2, host = ?3, port = ?4, username = ?5,
@@ -475,7 +477,7 @@ impl Store {
             return Err(anyhow!("connection named {name:?} not found"));
         }
 
-        let entry = conn.query_row(
+        let entry = tx.query_row(
             r#"
             SELECT id, name, protocol, host, port, username, tags,
                    password_ciphertext IS NOT NULL, notes, created_at, updated_at
@@ -484,7 +486,16 @@ impl Store {
             params![new_name],
             row_to_entry,
         )?;
+        tx.commit()?;
         Ok(entry)
+    }
+
+    /// SQLite's actual filename, which can differ from the supplied path (e.g. a URI).
+    pub fn file_path(&self) -> Result<std::path::PathBuf> {
+        self.lock()?
+            .path()
+            .map(std::path::PathBuf::from)
+            .context("cannot determine SQLite database path")
     }
 
     /// Export all connections without any password or ciphertext data.
@@ -623,25 +634,21 @@ impl Store {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<ConnectionEntry>> {
-        let pattern = format!("%{}%", query.trim());
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, name, protocol, host, port, username, tags,
-                   password_ciphertext IS NOT NULL, notes, created_at, updated_at
-            FROM connections
-            WHERE name LIKE ?1 COLLATE NOCASE
-               OR host LIKE ?1 COLLATE NOCASE
-               OR COALESCE(username, '') LIKE ?1 COLLATE NOCASE
-               OR tags LIKE ?1 COLLATE NOCASE
-               OR COALESCE(notes, '') LIKE ?1 COLLATE NOCASE
-            ORDER BY name COLLATE NOCASE ASC
-            "#,
-        )?;
-        let rows = stmt
-            .query_map(params![pattern], row_to_entry)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        use unicase::UniCase;
+
+        // SQLite LIKE folds only ASCII and treats '%' and '_' as wildcards.
+        // Search decoded tag values individually, never their JSON encoding.
+        let needle = UniCase::new(query).to_folded_case();
+        let mut entries = self.list(None, None)?;
+        entries.retain(|entry| {
+            [&entry.name, &entry.host]
+                .into_iter()
+                .chain(&entry.username)
+                .chain(&entry.notes)
+                .chain(&entry.tags)
+                .any(|value| UniCase::new(value).to_folded_case().contains(&needle))
+        });
+        Ok(entries)
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<ConnectionEntry>> {
@@ -901,6 +908,70 @@ mod tests {
         }
         let store = Store::open(&path, Some("wrong-master")).unwrap();
         assert!(store.password_for("x").is_err());
+    }
+
+    #[test]
+    fn edit_preserves_fields_committed_while_waiting_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.db");
+        let store = Store::open(&path, None).unwrap();
+        store.add(&new("server", "ssh")).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "BEGIN IMMEDIATE; UPDATE connections SET notes = 'concurrent edit' WHERE name = 'server'",
+        ).unwrap();
+        // Release the independent writer exactly when the edit first needs the lock.
+        store
+            .lock()
+            .unwrap()
+            .busy_handler(Some(move |attempt| {
+                attempt == 0 && writer.execute_batch("COMMIT").is_ok()
+            }))
+            .unwrap();
+
+        let edited = store
+            .update_connection(
+                "server",
+                &ConnectionUpdate {
+                    host: Some("new.example".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(edited.host, "new.example");
+        assert_eq!(edited.notes.as_deref(), Some("concurrent edit"));
+        let saved = store.get_by_name("server").unwrap().unwrap();
+        assert_eq!(saved.notes, edited.notes);
+        assert_eq!(saved.host, edited.host);
+    }
+
+    #[test]
+    fn search_matches_literal_unicode_substrings_in_individual_fields() {
+        let store = Store::open_in_memory(None).unwrap();
+        store.add(&new("other", "ssh")).unwrap();
+        store
+            .add(&NewConnection {
+                host: "MÜNCHEN.example".into(),
+                username: Some("Юлия".into()),
+                tags: vec!["СЕРВЕР".into(), "a\"b".into()],
+                notes: Some("Straße 50%_".into()),
+                ..new("Кластер", "ssh")
+            })
+            .unwrap();
+        for query in ["ласТ", "mün", "ЮЛИ", "ерВ", "a\"b", "STRASSE", "%", "_"] {
+            let result = store.search(query).unwrap();
+            assert_eq!(result.len(), 1, "{query}");
+            assert_eq!(result[0].name, "Кластер");
+        }
+    }
+
+    #[test]
+    fn search_does_not_match_wildcards_or_json_syntax() {
+        let store = Store::open_in_memory(None).unwrap();
+        store.add(&new("only", "ssh")).unwrap();
+        for query in ["%", "_", "[", "\"", "]", " only"] {
+            assert!(store.search(query).unwrap().is_empty(), "{query}");
+        }
     }
 
     #[test]

@@ -45,9 +45,16 @@ pub fn build_command(entry: &ConnectionEntry) -> Result<CommandSpec> {
         }
         "sftp" => {
             let mut args = vec!["-P".to_string(), entry.port.to_string()];
+            // SFTP uses ':' to introduce a remote path. Keep any IPv6 zone ID.
+            let address = host.split_once('%').map_or(host, |(ip, _)| ip);
+            let host = if address.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
             args.push(match user {
                 Some(user) => format!("{user}@{host}"),
-                None => host.to_string(),
+                None => host,
             });
             ("sftp".to_string(), args)
         }
@@ -162,6 +169,23 @@ mod tests {
             build_command(&entry("telnet", 23)).unwrap().args,
             vec!["host.example", "23"]
         );
+    }
+
+    #[test]
+    fn sftp_brackets_ipv6_once_with_or_without_a_user() {
+        for host in ["2001:db8::1", "[2001:db8::1]"] {
+            let mut target = entry("sftp", 2222);
+            target.host = host.into();
+            assert_eq!(
+                build_command(&target).unwrap().args,
+                ["-P", "2222", "alice@[2001:db8::1]"]
+            );
+            target.username = None;
+            assert_eq!(
+                build_command(&target).unwrap().args,
+                ["-P", "2222", "[2001:db8::1]"]
+            );
+        }
     }
 
     #[test]
